@@ -185,7 +185,7 @@ impl Model {
     /// [`Session`]s concurrently in parallel on the same shared [`Model`]
     /// (sharing read-only weights and promoted CPU weight buffers).
     pub fn supports_concurrent_sessions(&self) -> bool {
-        self.arch() == "parakeet" && self.backend() == "CPU"
+        (self.arch() == "parakeet" || self.arch() == "gigaam") && self.backend() == "CPU"
     }
 
     /// Open a concurrent ASR session with explicit options that runs in

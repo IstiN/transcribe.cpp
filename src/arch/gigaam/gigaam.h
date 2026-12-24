@@ -10,6 +10,7 @@
 #pragma once
 
 #include "decoder.h"
+#include "encoder.h"
 #include "mel.h"
 #include "transcribe-backend.h"
 #include "transcribe-load-common.h"
@@ -72,6 +73,39 @@ struct GigaamSession final : public transcribe_session {
     std::vector<float> pos_buf;  // cos/sin rotary PE bank, host scratch
     std::vector<float> mel_win;  // windowed encode: one window's mel slice
     std::vector<float> enc_host;
+
+    // Per-session CPU backend handle (non-null when the parent GigaamModel is
+    // CPU-only: plan.primary_kind == BackendKind::Cpu && scheduler_list.size() == 1).
+    // Allows multiple sessions to run streaming and offline inference truly in
+    // parallel while sharing ONE immutable GigaamModel.
+    ggml_backend_t session_cpu_backend = nullptr;
+
+    ggml_backend_t * sched_backends(GigaamModel * gm, int * out_count) {
+        if (session_cpu_backend != nullptr) {
+            *out_count = 1;
+            return &session_cpu_backend;
+        }
+        *out_count = static_cast<int>(gm->plan.scheduler_list.size());
+        return gm->plan.scheduler_list.data();
+    }
+
+    ggml_backend_t primary_backend_for_session(GigaamModel * gm) const {
+        return session_cpu_backend != nullptr ? session_cpu_backend : gm->plan.primary;
+    }
+
+    // Native Zapformer streaming state (GigaAM-v4 dual-mode, 160/320/640 ms).
+    ZapformerStreamGraph stream_graph;
+    RnntStreamState      stream_rnnt;
+    std::vector<float>   stream_pcm_buf;
+    std::vector<float>   stream_mel_buf;
+    std::vector<float>   stream_features_buf;
+    std::vector<float>   stream_enc_chunk;
+    std::vector<int>     stream_raw_tokens;
+    std::vector<int>     stream_raw_frames;
+    int64_t              stream_enc_position     = 0;
+    int64_t              stream_audio_in_samples = 0;
+    int64_t              stream_mel_consumed     = 0;
+    int32_t              stream_language_slot    = 0;
 
     GigaamSession() = default;
     ~GigaamSession() override;

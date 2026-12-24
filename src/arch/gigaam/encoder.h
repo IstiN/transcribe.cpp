@@ -3,6 +3,9 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "transcribe.h"
 
 #include <string>
 #include <utility>
@@ -107,5 +110,62 @@ EncoderBuild build_encoder_graph(ggml_context *        compute_ctx,
 // turns the adjacent lanes (2i, 2i + 1) by the cos/sin of the reference's
 // angle, rounded through F16 as the GigaAM-v4 checkpoint stores them.
 void fill_zapformer_rope_tables(const EncoderBuild & eb, const GigaamHParams & hp);
+
+
+// ---------------------------------------------------------------------------
+// Native Zapformer streaming encoder (GigaAM-v4 dual-mode, 160/320/640 ms).
+// ---------------------------------------------------------------------------
+
+struct ZapformerStreamConfig {
+    int chunk        = 8;   // encoder frames per chunk (4=160ms, 8=320ms, 16=640ms)
+    int left_context = 32;  // attention history frames
+    int window_left  = 32;  // attention window left (-1 = unlimited)
+    int window_right = 0;   // attention window right (-1 = unlimited)
+};
+
+struct ZapformerStreamStageInputs {
+    ggml_tensor * query_positions = nullptr;  // I32 [n]
+    ggml_tensor * key_positions   = nullptr;  // I32 [history]
+    ggml_tensor * attn_mask       = nullptr;  // F32 [history, n, 1, 1]
+    ggml_tensor * mean_weights    = nullptr;  // F32 [history, n] (conv stages only)
+    ggml_tensor * valid           = nullptr;  // F32 [1, n, 1] (conv stages only)
+    ggml_tensor * future[2]       = { nullptr, nullptr };  // F32 [1, n, 1] (conv stages only)
+};
+
+struct ZapformerStreamGraph {
+    ZapformerStreamConfig config{};
+    ggml_context *        cache_ctx = nullptr;
+    ggml_backend_buffer_t cache_buf = nullptr;
+    ggml_context *        graph_ctx = nullptr;
+    ggml_cgraph *         graph     = nullptr;
+    ggml_gallocr_t        allocr    = nullptr;
+
+    ggml_tensor * mel_in            = nullptr;  // F32 [n_mels, 4*chunk, 1, 1]
+    ggml_tensor * frontend_valid[3] = { nullptr, nullptr, nullptr };  // F32 [1, T_lvl, 1, 1]
+    ggml_tensor * valid             = nullptr;  // F32 [1, chunk, 1]
+    ggml_tensor * language_in       = nullptr;  // I32 [1] (optional)
+    ggml_tensor * encoded           = nullptr;  // F32 [d_model, chunk, 1]
+
+    std::vector<ZapformerStreamStageInputs> stages;
+    std::vector<ggml_tensor *>              caches;
+
+    bool is_built() const noexcept { return graph != nullptr && allocr != nullptr && encoded != nullptr; }
+    void destroy() noexcept;
+};
+
+transcribe_status build_zapformer_stream_graph(const GigaamWeights &         weights,
+                                               const GigaamHParams &         hp,
+                                               const ZapformerStreamConfig & sc,
+                                               ggml_backend_t                backend,
+                                               const char *                  backend_name,
+                                               ZapformerStreamGraph &        out);
+
+void reset_zapformer_stream_caches(ZapformerStreamGraph & g);
+
+void write_zapformer_stream_inputs(const ZapformerStreamGraph & g,
+                                   const GigaamHParams &        hp,
+                                   int64_t                      position,
+                                   int64_t                      mel_frames,
+                                   int32_t                      language_slot);
 
 }  // namespace transcribe::gigaam

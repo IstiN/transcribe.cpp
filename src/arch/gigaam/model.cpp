@@ -8,6 +8,7 @@
 #include "encoder.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "gigaam.h"
@@ -43,7 +44,21 @@ extern const Arch arch;
 static_assert(std::is_base_of_v<transcribe_model, GigaamModel>);
 static_assert(std::is_base_of_v<transcribe_session, GigaamSession>);
 
-GigaamSession::~GigaamSession() = default;
+GigaamSession::~GigaamSession() {
+    stream_graph.destroy();
+    if (sched != nullptr) {
+        ggml_backend_sched_free(sched);
+        sched = nullptr;
+    }
+    if (compute_ctx != nullptr) {
+        ggml_free(compute_ctx);
+        compute_ctx = nullptr;
+    }
+    if (session_cpu_backend != nullptr) {
+        safe_backend_free(session_cpu_backend);
+        session_cpu_backend = nullptr;
+    }
+}
 
 namespace {
 
@@ -64,9 +79,12 @@ void release_if_oversized(std::vector<float> & v) noexcept {
 // utterance, so release them after a long one rather than pinning them.
 void GigaamSession::on_scratch_released() noexcept {
     encoder_out = nullptr;
+    stream_graph.destroy();
     release_if_oversized(mel_buf);
     release_if_oversized(mel_win);
     release_if_oversized(enc_host);
+    release_if_oversized(stream_pcm_buf);
+    release_if_oversized(stream_mel_buf);
 }
 
 GigaamModel::~GigaamModel() {
@@ -119,6 +137,10 @@ transcribe_status load_header(Loader &                             loader,
     }
     if (auto st = read_gigaam_hparams(loader.gguf(), m->hparams); st != TRANSCRIBE_OK) {
         return st;
+    }
+    if (m->hparams.encoder_kind == EncoderKind::Zapformer && m->hparams.zap_causal_frontend &&
+        m->hparams.head_kind == HeadKind::RNNT) {
+        m->caps.supports_streaming = true;
     }
     if (!m->hparams.language_codes.empty()) {
         m->set_languages(m->hparams.language_codes);
@@ -190,10 +212,19 @@ transcribe_status init_context(transcribe_model *                model,
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
 
-    auto gc       = std::make_unique<GigaamSession>();
+    auto * gm     = static_cast<GigaamModel *>(model);
+    auto   gc     = std::make_unique<GigaamSession>();
     gc->model     = model;
     gc->n_threads = params->n_threads;
     gc->kv_type   = params->kv_type;
+
+    if (gm->plan.primary_kind == transcribe::BackendKind::Cpu && gm->plan.scheduler_list.size() == 1) {
+        gc->session_cpu_backend = ggml_backend_cpu_init();
+        if (gc->session_cpu_backend == nullptr) {
+            transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "gigaam: ggml_backend_cpu_init failed");
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+    }
 
     *out_ctx = gc.release();
     return TRANSCRIBE_OK;
@@ -266,8 +297,9 @@ transcribe_status reset_compute_ctx(GigaamSession * gc) {
 // the session thread count to the CPU backend.
 transcribe_status alloc_encoder_graph(GigaamSession * gc, GigaamModel * gm, ggml_cgraph * graph) {
     if (gc->sched == nullptr) {
-        gc->sched = ggml_backend_sched_new(gm->plan.scheduler_list.data(), nullptr,
-                                           static_cast<int>(gm->plan.scheduler_list.size()),
+        int              n_backends = 0;
+        ggml_backend_t * backends   = gc->sched_backends(gm, &n_backends);
+        gc->sched = ggml_backend_sched_new(backends, nullptr, n_backends,
                                            /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
         if (gc->sched == nullptr) {
             transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "gigaam: ggml_backend_sched_new failed");
@@ -957,6 +989,325 @@ transcribe_status run_batch(transcribe_session *          session,
 
 }  // namespace
 
+namespace {
+
+int resolve_zapformer_stream_chunk_frames() {
+    const char * env_raw = std::getenv("TRANSCRIBE_GIGAAM_STREAM_CHUNK_MS");
+    const std::string raw = env_raw != nullptr ? std::string(env_raw) : std::string();
+    if (raw.empty()) {
+        return 8;  // 320 ms default (8 encoder frames @ 40 ms)
+    }
+    const int ms = std::atoi(raw.c_str());
+    switch (ms) {
+        case 160: return 4;
+        case 320: return 8;
+        case 640: return 16;
+        default:
+            log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                    "gigaam stream: unsupported TRANSCRIBE_GIGAAM_STREAM_CHUNK_MS=%s (expected 160/320/640), using 320",
+                    raw.c_str());
+            return 8;
+    }
+}
+
+void rebuild_stream_snapshot(GigaamSession * gc, GigaamModel * gm) {
+    std::string text = gm->tok.decode(gc->stream_raw_tokens.data(), static_cast<int>(gc->stream_raw_tokens.size()));
+    gc->raw_text     = text;
+    if (!text.empty() && text.front() == ' ') {
+        text.erase(text.begin());
+    }
+    gc->full_text   = text;
+    gc->has_result  = true;
+    gc->result_kind = TRANSCRIBE_TIMESTAMPS_TOKEN;
+
+    gc->tokens.clear();
+    gc->tokens.reserve(gc->stream_raw_tokens.size());
+    for (size_t i = 0; i < gc->stream_raw_tokens.size(); ++i) {
+        transcribe_session::TokenEntry te{};
+        te.id    = gc->stream_raw_tokens[i];
+        te.text  = gm->tok.token(gc->stream_raw_tokens[i]);
+        te.t0_ms = static_cast<int64_t>(gc->stream_raw_frames[i]) * 40;
+        te.t1_ms = te.t0_ms + 40;
+        gc->tokens.push_back(te);
+    }
+    gc->n_committed_tokens   = static_cast<int>(gc->tokens.size());
+    gc->n_committed_words    = 0;
+    gc->n_committed_segments = 0;
+}
+
+transcribe_status extract_stream_mel_frames(GigaamSession * gc, GigaamModel * gm) {
+    const int win = gm->mel.win_length;
+    const int hop = gm->mel.hop_length;
+    const int F   = gm->mel.n_mels;
+    if (static_cast<int>(gc->stream_pcm_buf.size()) < win) {
+        return TRANSCRIBE_OK;
+    }
+    const int frames    = static_cast<int>((gc->stream_pcm_buf.size() - static_cast<size_t>(win)) / static_cast<size_t>(hop)) + 1;
+    const size_t n_samp = static_cast<size_t>(frames - 1) * static_cast<size_t>(hop) + static_cast<size_t>(win);
+
+    int n_out = 0;
+    if (auto st = gm->mel.compute(gc->stream_pcm_buf.data(), n_samp, gc->mel_buf, n_out, gc->n_threads);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    // Transpose [F, n_out] -> time-major [n_out, F] appended into stream_mel_buf.
+    const size_t base = gc->stream_mel_buf.size();
+    gc->stream_mel_buf.resize(base + static_cast<size_t>(n_out) * static_cast<size_t>(F));
+    for (int t = 0; t < n_out; ++t) {
+        float * dst = gc->stream_mel_buf.data() + base + static_cast<size_t>(t) * static_cast<size_t>(F);
+        for (int m = 0; m < F; ++m) {
+            dst[m] = gc->mel_buf[static_cast<size_t>(m) * static_cast<size_t>(n_out) + static_cast<size_t>(t)];
+        }
+    }
+    const size_t consume = static_cast<size_t>(frames) * static_cast<size_t>(hop);
+    gc->stream_pcm_buf.erase(gc->stream_pcm_buf.begin(), gc->stream_pcm_buf.begin() + static_cast<ptrdiff_t>(consume));
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status run_stream_chunks(GigaamSession * gc, GigaamModel * gm, bool is_final) {
+    const int    F        = gm->hparams.fe_num_mels;
+    const int    chunk    = gc->stream_graph.config.chunk;
+    const int    cap_mels = 4 * chunk;
+    const int    d_model  = gm->hparams.enc_d_model;
+    ggml_backend_t backend = gc->primary_backend_for_session(gm);
+
+    if (ggml_backend_is_cpu(backend)) {
+        const int n_th = gc->n_threads > 0 ? gc->n_threads : transcribe::default_n_threads();
+        ggml_backend_cpu_set_n_threads(backend, n_th);
+    }
+
+    size_t offset_floats = 0;
+    while (true) {
+        const int pending_mels = static_cast<int>((gc->stream_mel_buf.size() - offset_floats) / static_cast<size_t>(F));
+        if (pending_mels == 0 || (pending_mels < cap_mels && !is_final)) {
+            break;
+        }
+        if (gc->poll_abort()) {
+            return TRANSCRIBE_ERR_ABORTED;
+        }
+        const int n_mels_this = std::min(pending_mels, cap_mels);
+        gc->stream_features_buf.assign(static_cast<size_t>(cap_mels) * static_cast<size_t>(F), 0.0f);
+        std::memcpy(gc->stream_features_buf.data(),
+                    gc->stream_mel_buf.data() + offset_floats,
+                    static_cast<size_t>(n_mels_this) * static_cast<size_t>(F) * sizeof(float));
+
+        ggml_backend_tensor_set(gc->stream_graph.mel_in, gc->stream_features_buf.data(), 0,
+                                gc->stream_features_buf.size() * sizeof(float));
+        write_zapformer_stream_inputs(gc->stream_graph, gm->hparams, gc->stream_enc_position, n_mels_this,
+                                      gc->stream_language_slot);
+
+        const int64_t t_enc0 = ggml_time_us();
+        if (ggml_backend_graph_compute(backend, gc->stream_graph.graph) != GGML_STATUS_SUCCESS) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "gigaam stream: graph_compute failed");
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+        gc->t_encode_us += ggml_time_us() - t_enc0;
+
+        const int valid_enc = std::min(chunk, ((n_mels_this + 1) / 2 + 1) / 2);
+        gc->stream_enc_chunk.resize(static_cast<size_t>(chunk) * static_cast<size_t>(d_model));
+        ggml_backend_tensor_get(gc->stream_graph.encoded, gc->stream_enc_chunk.data(), 0,
+                                gc->stream_enc_chunk.size() * sizeof(float));
+
+        const int64_t t_dec0 = ggml_time_us();
+        if (auto st = decode_rnnt_greedy_stream_step(gm->host_decoder, gm->hparams, gc->stream_enc_chunk.data(),
+                                                     valid_enc, gm->hparams.rnnt_max_symbols, gc->stream_rnnt,
+                                                     gc->stream_raw_tokens, gc->stream_raw_frames);
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+        gc->t_decode_us += ggml_time_us() - t_dec0;
+
+        gc->stream_enc_position += valid_enc;
+        gc->stream_mel_consumed += n_mels_this;
+        offset_floats += static_cast<size_t>(n_mels_this) * static_cast<size_t>(F);
+    }
+
+    if (offset_floats > 0) {
+        gc->stream_mel_buf.erase(gc->stream_mel_buf.begin(),
+                                 gc->stream_mel_buf.begin() + static_cast<ptrdiff_t>(offset_floats));
+    }
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status stream_validate(const transcribe_session *       session,
+                                  const transcribe_run_params *    run_params,
+                                  const transcribe_stream_params * /*stream_params*/) {
+    if (session == nullptr || session->model == nullptr) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    const auto * gm = static_cast<const GigaamModel *>(session->model);
+    if (gm->hparams.encoder_kind != EncoderKind::Zapformer || !gm->hparams.zap_causal_frontend ||
+        gm->hparams.head_kind != HeadKind::RNNT) {
+        return TRANSCRIBE_ERR_NOT_IMPLEMENTED;
+    }
+    if (!gm->hparams.language_codes.empty() && run_params != nullptr && run_params->language != nullptr &&
+        std::strcmp(run_params->language, "auto") != 0) {
+        const auto & codes = gm->hparams.language_codes;
+        if (std::find(codes.begin(), codes.end(), run_params->language) == codes.end()) {
+            return TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE;
+        }
+    }
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status stream_begin(transcribe_session *             session,
+                               const transcribe_run_params *    run_params,
+                               const transcribe_stream_params * stream_params) {
+    if (auto st = stream_validate(session, run_params, stream_params); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    auto * gc = static_cast<GigaamSession *>(session);
+    auto * gm = static_cast<GigaamModel *>(gc->model);
+
+    gc->stream_language_slot = 0;
+    if (!gm->hparams.language_codes.empty() && run_params != nullptr && run_params->language != nullptr &&
+        std::strcmp(run_params->language, "auto") != 0) {
+        const auto & codes = gm->hparams.language_codes;
+        const auto   it    = std::find(codes.begin(), codes.end(), run_params->language);
+        if (it != codes.end()) {
+            gc->stream_language_slot = static_cast<int32_t>(it - codes.begin()) + 1;
+        }
+    }
+
+    ZapformerStreamConfig sc{};
+    sc.chunk        = resolve_zapformer_stream_chunk_frames();
+    sc.left_context = 32;
+    sc.window_left  = 32;
+    sc.window_right = 0;
+
+    if (!gc->stream_graph.is_built() || gc->stream_graph.config.chunk != sc.chunk ||
+        gc->stream_graph.config.left_context != sc.left_context) {
+        ggml_backend_t backend = gc->primary_backend_for_session(gm);
+        if (auto st = build_zapformer_stream_graph(gm->weights, gm->hparams, sc, backend, gm->backend.c_str(),
+                                                   gc->stream_graph);
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+    } else {
+        reset_zapformer_stream_caches(gc->stream_graph);
+    }
+
+    gc->stream_rnnt.reset(gm->hparams.pred_hidden);
+    gc->stream_pcm_buf.clear();
+    gc->stream_mel_buf.clear();
+    gc->stream_raw_tokens.clear();
+    gc->stream_raw_frames.clear();
+    gc->stream_enc_position     = 0;
+    gc->stream_audio_in_samples = 0;
+    gc->stream_mel_consumed     = 0;
+    gc->t_encode_us             = 0;
+    gc->t_decode_us             = 0;
+    gc->full_text.clear();
+    gc->raw_text.clear();
+    gc->tokens.clear();
+    gc->words.clear();
+    gc->segments.clear();
+    gc->has_result           = false;
+    gc->n_committed_tokens   = 0;
+    gc->n_committed_words    = 0;
+    gc->n_committed_segments = 0;
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status stream_feed(transcribe_session *       session,
+                              const float *              pcm,
+                              int                        n_samples,
+                              transcribe_stream_update * update) {
+    auto * gc = static_cast<GigaamSession *>(session);
+    auto * gm = static_cast<GigaamModel *>(gc->model);
+    if (gm == nullptr || !gc->stream_graph.is_built()) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+
+    const size_t prev_tokens = gc->stream_raw_tokens.size();
+    gc->stream_pcm_buf.insert(gc->stream_pcm_buf.end(), pcm, pcm + n_samples);
+    gc->stream_audio_in_samples += n_samples;
+
+    if (auto st = extract_stream_mel_frames(gc, gm); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = run_stream_chunks(gc, gm, /*is_final=*/false); st != TRANSCRIBE_OK) {
+        return st;
+    }
+
+    const bool changed = gc->stream_raw_tokens.size() != prev_tokens;
+    if (changed) {
+        rebuild_stream_snapshot(gc, gm);
+        gc->stream_revision += 1;
+    }
+
+    const int64_t in_ms  = (gc->stream_audio_in_samples * 1000) / gm->hparams.fe_sample_rate;
+    const int64_t com_ms = (gc->stream_mel_consumed * gm->hparams.fe_hop_length * 1000) / gm->hparams.fe_sample_rate;
+    if (update != nullptr) {
+        update->result_changed     = changed;
+        update->revision           = gc->stream_revision;
+        update->input_received_ms  = in_ms;
+        update->audio_committed_ms = com_ms;
+        update->buffered_ms        = std::max<int64_t>(0, in_ms - com_ms);
+    }
+    return TRANSCRIBE_OK;
+}
+
+transcribe_status stream_finalize(transcribe_session * session, transcribe_stream_update * update) {
+    auto * gc = static_cast<GigaamSession *>(session);
+    auto * gm = static_cast<GigaamModel *>(gc->model);
+    if (gm == nullptr || !gc->stream_graph.is_built()) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+
+    const size_t prev_tokens = gc->stream_raw_tokens.size();
+    if (auto st = extract_stream_mel_frames(gc, gm); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (auto st = run_stream_chunks(gc, gm, /*is_final=*/true); st != TRANSCRIBE_OK) {
+        return st;
+    }
+
+    const bool changed = gc->stream_raw_tokens.size() != prev_tokens;
+    if (changed || !gc->has_result) {
+        rebuild_stream_snapshot(gc, gm);
+    }
+    gc->stream_revision += 1;
+
+    const int64_t in_ms = (gc->stream_audio_in_samples * 1000) / gm->hparams.fe_sample_rate;
+    if (update != nullptr) {
+        update->result_changed     = true;
+        update->revision           = gc->stream_revision;
+        update->input_received_ms  = in_ms;
+        update->audio_committed_ms = in_ms;
+        update->buffered_ms        = 0;
+    }
+    return TRANSCRIBE_OK;
+}
+
+void stream_reset(transcribe_session * session) {
+    auto * gc = static_cast<GigaamSession *>(session);
+    if (gc == nullptr) {
+        return;
+    }
+    reset_zapformer_stream_caches(gc->stream_graph);
+    gc->stream_pcm_buf.clear();
+    gc->stream_mel_buf.clear();
+    gc->stream_raw_tokens.clear();
+    gc->stream_raw_frames.clear();
+    gc->stream_enc_position     = 0;
+    gc->stream_audio_in_samples = 0;
+    gc->stream_mel_consumed     = 0;
+
+    // Trim oversized buffers so unusually long utterances do not pin heap RAM.
+    constexpr size_t kMaxRetainedPcm = 16000 * 16;  // 16 s (~1 MiB)
+    if (gc->stream_pcm_buf.capacity() > kMaxRetainedPcm) {
+        std::vector<float>().swap(gc->stream_pcm_buf);
+    }
+    if (gc->stream_mel_buf.capacity() > kMaxRetainedPcm) {
+        std::vector<float>().swap(gc->stream_mel_buf);
+    }
+    release_if_oversized(gc->mel_buf);
+    release_if_oversized(gc->enc_host);
+}
+
+}  // namespace
+
 const Arch arch = {
     /*.name             =*/"gigaam",
     /* .load_header      = */ load_header,
@@ -964,11 +1315,11 @@ const Arch arch = {
     /*.init_context     =*/init_context,
     /*.run              =*/run,
     /*.run_batch        =*/run_batch,
-    /*.stream_validate  =*/nullptr,
-    /*.stream_begin     =*/nullptr,
-    /*.stream_feed      =*/nullptr,
-    /*.stream_finalize  =*/nullptr,
-    /*.stream_reset     =*/nullptr,
+    /*.stream_validate  =*/stream_validate,
+    /*.stream_begin     =*/stream_begin,
+    /*.stream_feed      =*/stream_feed,
+    /*.stream_finalize  =*/stream_finalize,
+    /*.stream_reset     =*/stream_reset,
     /*.accepts_ext_kind =*/nullptr,
 };
 

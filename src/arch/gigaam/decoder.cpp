@@ -477,6 +477,131 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & host,
     return TRANSCRIBE_OK;
 }
 
+transcribe_status decode_rnnt_greedy_stream_step(const HostDecoderWeights & host,
+                                                 const GigaamHParams &      hp,
+                                                 const float *              encoded,
+                                                 int                        T_enc,
+                                                 int                        max_symbols_per_step,
+                                                 RnntStreamState &          state,
+                                                 std::vector<int> &         out_tokens,
+                                                 std::vector<int> &         out_frames) {
+    if (T_enc <= 0) {
+        return TRANSCRIBE_OK;
+    }
+    const int H        = hp.pred_hidden;
+    const int enc_d    = hp.enc_d_model;
+    const int joint_h  = hp.joint_hidden;
+    const int n_class  = hp.joint_n_classes;
+    const int blank_id = n_class - 1;
+
+    if (encoded == nullptr || H <= 0 || enc_d <= 0 || joint_h <= 0 || n_class <= 1) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (static_cast<int>(state.h_cur.size()) != H) {
+        state.reset(H);
+    }
+
+    // Project all T_enc frames of this chunk into joint_h.
+    std::vector<float> enc_proj_all(static_cast<size_t>(T_enc) * joint_h, 0.0f);
+#if TRANSCRIBE_HAS_BLAS
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, T_enc, joint_h, enc_d, 1.0f, encoded, enc_d,
+                host.joint_enc_w.data(), enc_d, 0.0f, enc_proj_all.data(), joint_h);
+    for (int t = 0; t < T_enc; ++t) {
+        float * proj = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
+        for (int j = 0; j < joint_h; ++j) {
+            proj[j] += host.joint_enc_b[j];
+        }
+    }
+#else
+    for (int t = 0; t < T_enc; ++t) {
+        const float * enc_frame = encoded + static_cast<size_t>(t) * enc_d;
+        float *       proj      = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
+        matvec_add(host.joint_enc_w.data(), host.joint_enc_b.data(), enc_frame, joint_h, enc_d, proj);
+    }
+#endif
+
+    std::vector<float> gates(4 * H, 0.0f);
+    std::vector<float> pred_in(H, 0.0f);
+    std::vector<float> jh(joint_h, 0.0f);
+    std::vector<float> logits(n_class, 0.0f);
+    std::vector<float> span_pred_proj;
+    std::vector<float> span_join;
+    std::vector<float> span_logits;
+    std::vector<int>   span_tokens;
+
+    constexpr int lookahead_min = 8;
+    constexpr int lookahead_max = 32;
+    int           lookahead     = lookahead_min;
+    int           t             = 0;
+    while (t < T_enc) {
+        if (state.predictor_dirty) {
+            if (state.fresh) {
+                std::fill(pred_in.begin(), pred_in.end(), 0.0f);
+            } else {
+                std::memcpy(pred_in.data(),
+                            host.pred_embed.data() + static_cast<size_t>(state.last_token) * H,
+                            H * sizeof(float));
+            }
+            lstm_step(pred_in.data(), state.h_cur.data(), state.c_cur.data(), host.lstm_Wx[0].data(),
+                      host.lstm_Wh[0].data(), host.lstm_b[0].data(), H, state.h_next.data(), state.c_next.data(),
+                      gates.data());
+            state.predictor_dirty = false;
+        }
+
+        const int span = std::min(lookahead, T_enc - t);
+        joint_argmax_span(host, enc_proj_all.data() + static_cast<size_t>(t) * joint_h, state.h_next.data(), span, H,
+                          joint_h, n_class, span_pred_proj, span_join, span_logits, span_tokens);
+
+        int offset = 0;
+        while (offset < span && span_tokens[offset] == blank_id) {
+            ++offset;
+        }
+        if (offset == span) {
+            t += span;
+            lookahead = std::min(2 * lookahead, lookahead_max);
+            continue;
+        }
+        lookahead = lookahead_min;
+
+        t += offset;
+        int tok = span_tokens[offset];
+        out_tokens.push_back(tok);
+        out_frames.push_back(state.frame_offset + t);
+        state.h_cur           = state.h_next;
+        state.c_cur           = state.c_next;
+        state.last_token      = tok;
+        state.fresh           = false;
+        state.predictor_dirty = true;
+
+        int sym_count = 1;
+        while (max_symbols_per_step <= 0 || sym_count < max_symbols_per_step) {
+            std::memcpy(pred_in.data(),
+                        host.pred_embed.data() + static_cast<size_t>(state.last_token) * H,
+                        H * sizeof(float));
+            lstm_step(pred_in.data(), state.h_cur.data(), state.c_cur.data(), host.lstm_Wx[0].data(),
+                      host.lstm_Wh[0].data(), host.lstm_b[0].data(), H, state.h_next.data(), state.c_next.data(),
+                      gates.data());
+            state.predictor_dirty = false;
+            const float * enc_p   = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
+            tok                   = joint_argmax(host, enc_p, state.h_next.data(), H, joint_h, n_class, jh, logits);
+            if (tok == blank_id) {
+                break;
+            }
+            out_tokens.push_back(tok);
+            out_frames.push_back(state.frame_offset + t);
+            state.h_cur           = state.h_next;
+            state.c_cur           = state.c_next;
+            state.last_token      = tok;
+            state.predictor_dirty = true;
+            ++sym_count;
+        }
+        ++t;
+    }
+
+    state.frame_offset += T_enc;
+    return TRANSCRIBE_OK;
+}
+
 // CTC greedy decode. The 1×1 Conv1d head is a per-frame linear:
 //   logits[t, :] = ctc_w @ encoded[t, :] + ctc_b
 // Layout of host.ctc_w after readback: ggml ne=[1, d_model, n_classes]

@@ -909,4 +909,484 @@ void fill_zapformer_rope_tables(const EncoderBuild & eb, const GigaamHParams & h
     ggml_backend_tensor_set(eb.zap_rope_in, rot.data(), 0, rot.size() * sizeof(float));
 }
 
+
+// ---------------------------------------------------------------------------
+// Native Zapformer streaming encoder (GigaAM-v4 dual-mode)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+inline int64_t floor_div_i64(int64_t a, int64_t b) {
+    return a >= 0 ? (a / b) : -((-a + b - 1) / b);
+}
+
+ggml_tensor * make_stream_leaf(ggml_context * ctx, ggml_type type, int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1, int64_t ne3 = 1) {
+    ggml_tensor * t = ggml_new_tensor_4d(ctx, type, ne0, ne1, ne2, ne3);
+    ggml_set_input(t);
+    ggml_set_output(t);
+    return t;
+}
+
+ggml_tensor * make_stream_cache(ggml_context * cache_ctx, std::vector<ggml_tensor *> & caches,
+                                int64_t ne0, int64_t ne1, int64_t ne2 = 1, int64_t ne3 = 1) {
+    ggml_tensor * t = ggml_new_tensor_4d(cache_ctx, GGML_TYPE_F32, ne0, ne1, ne2, ne3);
+    caches.push_back(t);
+    return t;
+}
+
+// Prepend persistent cache along dim=1 (time), and record an in-graph update
+// copying the last cache->ne[1] frames back into the persistent cache tensor.
+ggml_tensor * extend_stream_history(ggml_context *               ctx,
+                                    ggml_tensor *                cache,
+                                    ggml_tensor *                fresh,
+                                    std::vector<ggml_tensor *> & updates) {
+    ggml_tensor * fresh_c = ggml_is_contiguous(fresh) ? fresh : ggml_cont(ctx, fresh);
+    ggml_tensor * hist    = ggml_concat(ctx, cache, fresh_c, /*dim=*/1);
+    ggml_tensor * tail    = ggml_view_4d(ctx, hist,
+                                         hist->ne[0], cache->ne[1], hist->ne[2], hist->ne[3],
+                                         hist->nb[1], hist->nb[2], hist->nb[3],
+                                         static_cast<size_t>(hist->ne[1] - cache->ne[1]) * hist->nb[1]);
+    updates.push_back(ggml_cpy(ctx, tail, cache));
+    return hist;
+}
+
+ggml_tensor * build_zapformer_stream_layer(ggml_context *                     ctx,
+                                           ggml_context *                     cache_ctx,
+                                           ggml_tensor *                      x0,
+                                           const ZapformerStreamStageInputs & in,
+                                           int64_t                            cache_frames,
+                                           const ZapformerLayerWeights &      lw,
+                                           const ZapformerStageHParams &      shp,
+                                           const GigaamHParams &              hp,
+                                           std::vector<ggml_tensor *> &       caches,
+                                           std::vector<ggml_tensor *> &       updates) {
+    const int64_t D       = shp.dim;
+    const int     H       = shp.n_heads;
+    const int     qdim    = shp.qdim;
+    const int     vdim    = shp.vdim;
+    const int64_t dq      = static_cast<int64_t>(H) * qdim;
+    const int64_t dv      = static_cast<int64_t>(H) * vdim;
+    const int64_t n       = x0->ne[1];
+    const int64_t history = cache_frames + n;
+    const float   scale   = 1.0f / std::sqrt(static_cast<float>(qdim));
+    const bool    swish   = hp.zap_swish;
+
+    // 1. First feed-forward
+    ggml_tensor * x = ggml_add(ctx, x0, zap_feed_forward(ctx, x0, lw.ff1_in_w, lw.ff1_in_b, lw.ff1_out_w, lw.ff1_out_b, swish));
+
+    // 2. Streaming multi-head attention with pre-RoPE key cache & gated value cache
+    ggml_tensor * qk_norm = zap_rms_norm(ctx, x0, lw.attn_in_norm_w);
+    ggml_tensor * qk      = ggml_add(ctx, ggml_mul_mat(ctx, lw.attn_qk_in_w, qk_norm), lw.attn_qk_in_b);
+    ggml_tensor * q_flat  = ggml_cont(ctx, ggml_view_3d(ctx, qk, dq, n, 1, qk->nb[1], qk->nb[2], 0));
+    ggml_tensor * k_new   = ggml_cont(ctx, ggml_view_3d(ctx, qk, dq, n, 1, qk->nb[1], qk->nb[2], static_cast<size_t>(dq) * qk->nb[0]));
+
+    ggml_tensor * key_cache = make_stream_cache(cache_ctx, caches, dq, cache_frames, 1, 1);
+    ggml_tensor * k_hist    = extend_stream_history(ctx, key_cache, k_new, updates);  // [dq, history, 1, 1]
+
+    ggml_tensor * q = ggml_reshape_4d(ctx, q_flat, qdim, H, n, 1);
+    ggml_tensor * k = ggml_reshape_4d(ctx, k_hist, qdim, H, history, 1);
+    q = ggml_rope_ext(ctx, q, in.query_positions, nullptr, qdim, GGML_ROPE_TYPE_NORMAL, 0, hp.zap_rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    k = ggml_rope_ext(ctx, k, in.key_positions, nullptr, qdim, GGML_ROPE_TYPE_NORMAL, 0, hp.zap_rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+    ggml_tensor * vg    = ggml_add(ctx, ggml_mul_mat(ctx, lw.attn_vg_in_w, x), lw.attn_vg_in_b);
+    ggml_tensor * v_raw = ggml_view_3d(ctx, vg, dv, n, 1, vg->nb[1], vg->nb[2], 0);
+    ggml_tensor * g_in  = ggml_view_3d(ctx, vg, dv, n, 1, vg->nb[1], vg->nb[2], static_cast<size_t>(dv) * vg->nb[0]);
+    ggml_tensor * g_out = ggml_view_3d(ctx, vg, dv, n, 1, vg->nb[1], vg->nb[2], static_cast<size_t>(2 * dv) * vg->nb[0]);
+
+    ggml_tensor * v_new       = ggml_mul(ctx, v_raw, ggml_sigmoid(ctx, g_in));
+    ggml_tensor * value_cache = make_stream_cache(cache_ctx, caches, dv, cache_frames, 1, 1);
+    ggml_tensor * v_hist      = extend_stream_history(ctx, value_cache, v_new, updates);  // [dv, history, 1, 1]
+    ggml_tensor * v           = ggml_reshape_4d(ctx, v_hist, vdim, H, history, 1);
+
+    // SDPA: q [qdim, n, H, 1], k [qdim, history, H, 1], v [vdim, history, H, 1]
+    q                  = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
+    k                  = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
+    v                  = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
+    ggml_tensor * kq   = ggml_mul_mat(ctx, k, q);  // [history, n, H, 1]
+    kq                 = ggml_add(ctx, kq, in.attn_mask);
+    ggml_tensor * prob = ggml_soft_max_ext(ctx, kq, nullptr, scale, 0.0f);
+    ggml_tensor * v_t  = ggml_cont(ctx, ggml_permute(ctx, v, 1, 0, 2, 3));  // [history, vdim, H, 1]
+    ggml_tensor * o    = ggml_mul_mat(ctx, v_t, prob);                      // [vdim, n, H, 1]
+    o                  = ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // [vdim, H, n, 1]
+    o                  = ggml_reshape_3d(ctx, o, dv, n, 1);
+    o                  = ggml_mul(ctx, o, ggml_sigmoid(ctx, g_out));
+    o                  = ggml_add(ctx, ggml_mul_mat(ctx, lw.attn_out_w, o), lw.attn_out_b);
+    x                  = ggml_add(ctx, x, o);
+
+    // 3. Streaming conv module + second feed-forward (when conv_kernel > 0)
+    if (shp.conv_kernel > 0) {
+        ggml_tensor * cg   = ggml_add(ctx, ggml_mul_mat(ctx, lw.conv_in_w, x), lw.conv_in_b);
+        ggml_tensor * cx   = ggml_view_3d(ctx, cg, D, n, 1, cg->nb[1], cg->nb[2], 0);
+        ggml_tensor * gate = ggml_sigmoid(ctx, ggml_view_3d(ctx, cg, D, n, 1, cg->nb[1], cg->nb[2], static_cast<size_t>(D) * cg->nb[0]));
+        ggml_tensor * u    = ggml_mul(ctx, cx, in.valid);  // [D, n, 1]
+
+        // Weighted mean over attended history frames
+        ggml_tensor * mean_cache = make_stream_cache(cache_ctx, caches, D, cache_frames, 1, 1);
+        ggml_tensor * u_hist     = extend_stream_history(ctx, mean_cache, u, updates);  // [D, history, 1, 1]
+        ggml_tensor * u_hist_t   = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, u_hist, D, history)));  // [history, D]
+        ggml_tensor * mean       = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, u_hist_t, in.mean_weights), D, n, 1);
+        mean                     = ggml_mul(ctx, mean, lw.conv_weighted_mean_w);
+
+        // Depthwise 1D conv: radius past frames cached, future taps masked to inside chunk
+        const int     radius     = (shp.conv_kernel - 1) / 2;
+        ggml_tensor * conv_cache = make_stream_cache(cache_ctx, caches, D, radius, 1, 1);
+        ggml_tensor * past       = extend_stream_history(ctx, conv_cache, u, updates);  // [D, radius + n, 1, 1]
+        ggml_tensor * future_pad = ggml_pad(ctx, u, 0, radius, 0, 0);                   // [D, n + radius, 1]
+
+        ggml_tensor * knl = lw.conv_dw_w;
+        if (knl->type != GGML_TYPE_F32) {
+            knl = ggml_cast(ctx, knl, GGML_TYPE_F32);
+        }
+        ggml_tensor * taps = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, knl, shp.conv_kernel, D)));  // [D, kernel]
+        ggml_tensor * y    = nullptr;
+        for (int j = 0; j < shp.conv_kernel; ++j) {
+            ggml_tensor * tap  = ggml_view_1d(ctx, taps, D, static_cast<size_t>(j) * taps->nb[1]);
+            ggml_tensor * term = nullptr;
+            if (j <= radius) {
+                ggml_tensor * sl = ggml_view_3d(ctx, past, D, n, 1, past->nb[1], past->nb[2],
+                                                static_cast<size_t>(j) * past->nb[1]);
+                term = ggml_mul(ctx, sl, tap);
+            } else {
+                ggml_tensor * sl = ggml_view_3d(ctx, future_pad, D, n, 1, future_pad->nb[1], future_pad->nb[2],
+                                                static_cast<size_t>(j - radius) * future_pad->nb[1]);
+                term = ggml_mul(ctx, ggml_mul(ctx, sl, tap), in.future[j - radius - 1]);
+            }
+            y = (y == nullptr) ? term : ggml_add(ctx, y, term);
+        }
+        y = ggml_add(ctx, y, lw.conv_dw_b);
+        y = ggml_add(ctx, y, mean);
+        y = ggml_mul(ctx, y, gate);
+        y = zap_activation(ctx, y, swish);
+        x = ggml_add(ctx, x, ggml_add(ctx, ggml_mul_mat(ctx, lw.conv_out_w, y), lw.conv_out_b));
+
+        x = ggml_add(ctx, x, zap_feed_forward(ctx, x, lw.ff2_in_w, lw.ff2_in_b, lw.ff2_out_w, lw.ff2_out_b, swish));
+    }
+
+    ggml_tensor * blended = ggml_add(ctx, x0, ggml_scale(ctx, ggml_sub(ctx, x, x0), 0.25f));
+    return zap_rms_norm(ctx, blended, lw.out_norm_w);
+}
+
+}  // namespace
+
+void ZapformerStreamGraph::destroy() noexcept {
+    if (allocr != nullptr) {
+        ggml_gallocr_free(allocr);
+        allocr = nullptr;
+    }
+    if (graph_ctx != nullptr) {
+        ggml_free(graph_ctx);
+        graph_ctx = nullptr;
+    }
+    if (cache_buf != nullptr) {
+        ggml_backend_buffer_free(cache_buf);
+        cache_buf = nullptr;
+    }
+    if (cache_ctx != nullptr) {
+        ggml_free(cache_ctx);
+        cache_ctx = nullptr;
+    }
+    graph       = nullptr;
+    mel_in      = nullptr;
+    valid       = nullptr;
+    language_in = nullptr;
+    encoded     = nullptr;
+    for (int i = 0; i < 3; ++i) {
+        frontend_valid[i] = nullptr;
+    }
+    stages.clear();
+    caches.clear();
+}
+
+transcribe_status build_zapformer_stream_graph(const GigaamWeights &         w,
+                                               const GigaamHParams &         hp,
+                                               const ZapformerStreamConfig & sc,
+                                               ggml_backend_t                backend,
+                                               const char *                  backend_name,
+                                               ZapformerStreamGraph &        out) {
+    out.destroy();
+    if (hp.encoder_kind != EncoderKind::Zapformer || !hp.zap_causal_frontend) {
+        return TRANSCRIBE_ERR_NOT_IMPLEMENTED;
+    }
+    const int chunk = sc.chunk;
+    if (chunk <= 0 || (chunk % hp.zap_max_downsampling) != 0 ||
+        sc.left_context <= 0 || (sc.left_context % hp.zap_max_downsampling) != 0) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    out.config = sc;
+
+    // 1. Allocate metadata contexts (cache tensors live in cache_ctx/cache_buf;
+    //    compute nodes & leaf inputs live in graph_ctx/allocr).
+    {
+        ggml_init_params cp{};
+        cp.mem_size   = 512 * 1024;
+        cp.mem_buffer = nullptr;
+        cp.no_alloc   = true;
+        out.cache_ctx = ggml_init(cp);
+        if (out.cache_ctx == nullptr) {
+            return TRANSCRIBE_ERR_OOM;
+        }
+    }
+    {
+        ggml_init_params gp{};
+        gp.mem_size   = 16 * 1024 * 1024;
+        gp.mem_buffer = nullptr;
+        gp.no_alloc   = true;
+        out.graph_ctx = ggml_init(gp);
+        if (out.graph_ctx == nullptr) {
+            out.destroy();
+            return TRANSCRIBE_ERR_OOM;
+        }
+    }
+
+    ggml_context *             ctx         = out.graph_ctx;
+    ggml_context *             cache_ctx   = out.cache_ctx;
+    const auto &               fe          = w.zapformer.frontend;
+    const auto &               zap         = w.zapformer;
+    const bool                 direct_conv = conf::detect_direct_pw(backend_name);
+    const bool                 swish       = hp.zap_swish;
+    const int64_t              F           = hp.fe_num_mels;
+    const int64_t              mel_frames  = static_cast<int64_t>(4) * chunk;
+    const int64_t              c1          = fe.conv0_w->ne[3];
+    const int64_t              c2          = fe.conv1_w->ne[3];
+    const int64_t              c3          = fe.conv2_w->ne[3];
+    std::vector<ggml_tensor *> updates;
+
+    out.mel_in            = make_stream_leaf(ctx, GGML_TYPE_F32, F, mel_frames, 1, 1);
+    out.frontend_valid[0] = make_stream_leaf(ctx, GGML_TYPE_F32, 1, mel_frames, 1, 1);
+    out.frontend_valid[1] = make_stream_leaf(ctx, GGML_TYPE_F32, 1, 2 * chunk, 1, 1);
+    out.frontend_valid[2] = make_stream_leaf(ctx, GGML_TYPE_F32, 1, chunk, 1, 1);
+    out.valid             = make_stream_leaf(ctx, GGML_TYPE_F32, 1, chunk, 1, 1);
+
+    ggml_tensor * language = nullptr;
+    if (zap.language_embed != nullptr) {
+        out.language_in = make_stream_leaf(ctx, GGML_TYPE_I32, 1);
+        language        = ggml_get_rows(ctx, zap.language_embed, out.language_in);
+    }
+
+    // Streaming frontend: stateful caches of 2 / 1 / 1 / 2 time frames, no time padding.
+    // Conv1: stride=1, p0=1 (freq), p1=0 (time)
+    ggml_tensor * cache0 = make_stream_cache(cache_ctx, out.caches, F, 2, 1, 1);
+    ggml_tensor * x      = extend_stream_history(ctx, cache0, out.mel_in, updates);
+    x                    = conf::conv_2d_f32(ctx, fe.conv0_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/1, /*p1=*/0, 1, 1);
+    x                    = zap_activation(ctx, conf::add_conv_bias(ctx, x, fe.conv0_b), swish);
+    x                    = ggml_mul(ctx, x, out.frontend_valid[0]);
+
+    // Conv2: stride=2, p0=0, p1=0 (1 cached frame supplies top time pad)
+    ggml_tensor * cache1 = make_stream_cache(cache_ctx, out.caches, x->ne[0], 1, c1, 1);
+    x                    = extend_stream_history(ctx, cache1, x, updates);
+    x                    = zap_conv_2d(ctx, fe.conv1_w, x, /*s0=*/2, /*s1=*/2, /*p0=*/0, /*p1=*/0, direct_conv);
+    x                    = zap_activation(ctx, conf::add_conv_bias(ctx, x, fe.conv1_b), swish);
+    x                    = ggml_mul(ctx, x, out.frontend_valid[1]);
+
+    // Conv3: stride=2, p0=0, p1=0
+    ggml_tensor * cache2 = make_stream_cache(cache_ctx, out.caches, x->ne[0], 1, c2, 1);
+    x                    = extend_stream_history(ctx, cache2, x, updates);
+    x                    = zap_conv_2d(ctx, fe.conv2_w, x, /*s0=*/2, /*s1=*/2, /*p0=*/0, /*p1=*/0, direct_conv);
+    x                    = zap_activation(ctx, conf::add_conv_bias(ctx, x, fe.conv2_b), swish);
+    x                    = ggml_mul(ctx, x, out.frontend_valid[2]);
+
+    // ConvNeXt: 2 cached time frames, p0=1 (freq), p1=0 (time)
+    {
+        ggml_tensor * res    = x;
+        ggml_tensor * cache3 = make_stream_cache(cache_ctx, out.caches, x->ne[0], 2, c3, 1);
+        ggml_tensor * y      = extend_stream_history(ctx, cache3, x, updates);
+        y                    = conf::conv_2d_dw_direct_f32(ctx, fe.cn_dw_w, y, 1, 1, /*p0=*/1, /*p1=*/0, 1, 1);
+        y                    = conf::add_conv_bias(ctx, y, fe.cn_dw_b);
+        y                    = zap_conv_2d(ctx, fe.cn_pw1_w, y, 1, 1, 0, 0, direct_conv);
+        y                    = zap_activation(ctx, conf::add_conv_bias(ctx, y, fe.cn_pw1_b), swish, /*left=*/true);
+        y                    = zap_conv_2d(ctx, fe.cn_pw2_w, y, 1, 1, 0, 0, direct_conv);
+        y                    = conf::add_conv_bias(ctx, y, fe.cn_pw2_b);
+        x                    = ggml_add(ctx, res, y);
+    }
+
+    // Flatten [W, T=chunk, C, 1] -> [C*W, chunk, 1] -> linear -> [d_model, chunk, 1]
+    x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+    x = ggml_reshape_3d(ctx, x, x->ne[0] * x->ne[1], x->ne[2], x->ne[3]);
+    x = ggml_add(ctx, ggml_mul_mat(ctx, fe.out_w, x), fe.out_b);
+    x = ggml_mul(ctx, x, out.valid);
+
+    const int64_t d_model = x->ne[0];
+
+    // Stages
+    out.stages.resize(hp.zap_stages.size());
+    for (size_t s = 0; s < hp.zap_stages.size(); ++s) {
+        const auto &  shp          = hp.zap_stages[s];
+        const auto &  sw           = w.zapformer.stages[s];
+        const int64_t ds           = shp.downsampling;
+        const int64_t n            = chunk / ds;
+        const int64_t cache_frames = sc.left_context / ds;
+        const int64_t history      = cache_frames + n;
+
+        auto & st          = out.stages[s];
+        st.query_positions = make_stream_leaf(ctx, GGML_TYPE_I32, n);
+        st.key_positions   = make_stream_leaf(ctx, GGML_TYPE_I32, history);
+        st.attn_mask       = make_stream_leaf(ctx, GGML_TYPE_F32, history, n, 1, 1);
+        if (shp.conv_kernel > 0) {
+            st.mean_weights = make_stream_leaf(ctx, GGML_TYPE_F32, history, n);
+            st.valid        = make_stream_leaf(ctx, GGML_TYPE_F32, 1, n, 1);
+            st.future[0]    = make_stream_leaf(ctx, GGML_TYPE_F32, 1, n, 1);
+            st.future[1]    = make_stream_leaf(ctx, GGML_TYPE_F32, 1, n, 1);
+        }
+
+        if (ds > 1) {
+            x = ggml_mul(ctx, x, out.valid);
+            x = ggml_reshape_3d(ctx, x, d_model * ds, n, 1);
+        }
+
+        ggml_tensor * stack_res = x;
+        x                       = ggml_mul_mat(ctx, sw.proj_w, x);
+        ggml_tensor * bypass    = ggml_scale(ctx, x, shp.residual_scales[0]);
+        x                       = ggml_scale(ctx, x, shp.input_scale);
+
+        for (int l = 0; l < shp.n_layers; ++l) {
+            const auto & lw = sw.layers[l];
+            x = build_zapformer_stream_layer(ctx, cache_ctx, x, st, cache_frames, lw, shp, hp, out.caches, updates);
+            if (lw.film_w != nullptr && language != nullptr) {
+                ggml_tensor * film  = ggml_add(ctx, ggml_mul_mat(ctx, lw.film_w, language), lw.film_b);
+                ggml_tensor * gamma = ggml_view_1d(ctx, film, shp.dim, 0);
+                ggml_tensor * beta  = ggml_view_1d(ctx, film, shp.dim, static_cast<size_t>(shp.dim) * film->nb[0]);
+                gamma               = ggml_scale_bias(ctx, gamma, 1.0f, 1.0f);
+                x                   = ggml_add(ctx, ggml_mul(ctx, x, gamma), beta);
+            }
+            bypass = ggml_add(ctx, bypass, ggml_scale(ctx, x, shp.residual_scales[l + 1]));
+        }
+
+        x = ggml_add(ctx, stack_res, ggml_mul_mat(ctx, sw.proj_out_w, bypass));
+        if (ds > 1) {
+            x = ggml_reshape_3d(ctx, x, d_model, chunk, 1);
+        }
+    }
+
+    // Final RmsNorm + optional language fusion
+    x = ggml_rms_norm(ctx, x, hp.zap_out_norm_eps * hp.zap_out_norm_eps);
+    x = ggml_scale(ctx, x, hp.zap_out_norm_scale);
+    if (language != nullptr) {
+        ggml_tensor * bias = ggml_add(ctx, ggml_mul_mat(ctx, zap.fusion_lang_w, language), zap.fusion_in_b);
+        ggml_tensor * h    = ggml_add(ctx, ggml_mul_mat(ctx, zap.fusion_in_w, x), bias);
+        h                  = ggml_relu(ctx, h);
+        x                  = ggml_add(ctx, x, ggml_add(ctx, ggml_mul_mat(ctx, zap.fusion_out_w, h), zap.fusion_out_b));
+    }
+
+    out.encoded = x;
+    ggml_set_output(out.encoded);
+
+    // Allocate persistent cache buffer on the session backend.
+    out.cache_buf = ggml_backend_alloc_ctx_tensors(out.cache_ctx, backend);
+    if (out.cache_buf == nullptr) {
+        out.destroy();
+        return TRANSCRIBE_ERR_OOM;
+    }
+
+    // Build compute graph: encoded output first, then all persistent cache updates.
+    out.graph = ggml_new_graph_custom(ctx, /*size=*/16384, /*grads=*/false);
+    ggml_build_forward_expand(out.graph, out.encoded);
+    for (ggml_tensor * upd : updates) {
+        ggml_build_forward_expand(out.graph, upd);
+    }
+
+    out.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (out.allocr == nullptr || !ggml_gallocr_alloc_graph(out.allocr, out.graph)) {
+        out.destroy();
+        return TRANSCRIBE_ERR_OOM;
+    }
+
+    reset_zapformer_stream_caches(out);
+    return TRANSCRIBE_OK;
+}
+
+void reset_zapformer_stream_caches(ZapformerStreamGraph & g) {
+    if (g.cache_buf != nullptr) {
+        ggml_backend_buffer_clear(g.cache_buf, 0);
+    }
+}
+
+void write_zapformer_stream_inputs(const ZapformerStreamGraph & g,
+                                   const GigaamHParams &        hp,
+                                   int64_t                      position,
+                                   int64_t                      mel_frames,
+                                   int32_t                      language_slot) {
+    const int64_t chunk = g.config.chunk;
+    const int64_t lengths[3]      = { mel_frames, (mel_frames + 1) / 2, ((mel_frames + 1) / 2 + 1) / 2 };
+    const int64_t level_frames[3] = { 4 * chunk, 2 * chunk, chunk };
+    std::vector<float> buf;
+
+    for (int i = 0; i < 3; ++i) {
+        buf.assign(static_cast<size_t>(level_frames[i]), 0.0f);
+        const int64_t n_on = std::min(lengths[i], level_frames[i]);
+        std::fill(buf.begin(), buf.begin() + n_on, 1.0f);
+        ggml_backend_tensor_set(g.frontend_valid[i], buf.data(), 0, buf.size() * sizeof(float));
+    }
+    const int64_t valid = std::min(lengths[2], chunk);
+    ggml_backend_tensor_set(g.valid, buf.data(), 0, buf.size() * sizeof(float));
+
+    if (g.language_in != nullptr) {
+        ggml_backend_tensor_set(g.language_in, &language_slot, 0, sizeof(language_slot));
+    }
+
+    std::vector<int32_t> pos;
+    for (size_t s = 0; s < hp.zap_stages.size(); ++s) {
+        const auto &  in      = g.stages[s];
+        const int64_t ds      = hp.zap_stages[s].downsampling;
+        const int64_t n       = chunk / ds;
+        const int64_t cache   = g.config.left_context / ds;
+        const int64_t history = cache + n;
+        const int64_t past    = std::min(cache, position / ds);
+
+        pos.resize(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) {
+            pos[static_cast<size_t>(i)] = static_cast<int32_t>(past + i);
+        }
+        ggml_backend_tensor_set(in.query_positions, pos.data(), 0, pos.size() * sizeof(int32_t));
+
+        pos.resize(static_cast<size_t>(history));
+        for (int64_t k = 0; k < history; ++k) {
+            pos[static_cast<size_t>(k)] = static_cast<int32_t>(std::max<int64_t>(0, k - (cache - past)));
+        }
+        ggml_backend_tensor_set(in.key_positions, pos.data(), 0, pos.size() * sizeof(int32_t));
+
+        std::vector<float> mask(static_cast<size_t>(n * history));
+        std::vector<float> mean(static_cast<size_t>(n * history));
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t q     = position + i * ds;
+            int64_t       count = 0;
+            for (int64_t k = 0; k < history; ++k) {
+                const int64_t key       = position + (k - cache) * ds;
+                const bool    key_valid = (k < cache) ? (k >= cache - past) : ((k - cache) * ds < valid);
+                bool          allowed   = floor_div_i64(q, chunk) == floor_div_i64(key, chunk);
+                if (g.config.window_left != -1 || g.config.window_right != -1) {
+                    allowed = allowed || ((g.config.window_left < 0 || key >= q - g.config.window_left) &&
+                                          (g.config.window_right < 0 || key <= q + g.config.window_right));
+                }
+                const bool on = allowed && key_valid;
+                mask[static_cast<size_t>(i * history + k)] = on ? 0.0f : -std::numeric_limits<float>::infinity();
+                mean[static_cast<size_t>(i * history + k)] = on ? 1.0f : 0.0f;
+                count += on ? 1 : 0;
+            }
+            const float inv_count = 1.0f / static_cast<float>(std::max<int64_t>(1, count));
+            for (int64_t k = 0; k < history; ++k) {
+                mean[static_cast<size_t>(i * history + k)] *= inv_count;
+            }
+        }
+        ggml_backend_tensor_set(in.attn_mask, mask.data(), 0, mask.size() * sizeof(float));
+
+        if (in.mean_weights != nullptr) {
+            ggml_backend_tensor_set(in.mean_weights, mean.data(), 0, mean.size() * sizeof(float));
+            std::vector<float> sv(static_cast<size_t>(n));
+            std::vector<float> f1(static_cast<size_t>(n));
+            std::vector<float> f2(static_cast<size_t>(n));
+            const int64_t      span   = chunk / ds;
+            const int64_t      phase0 = position / ds;
+            for (int64_t i = 0; i < n; ++i) {
+                sv[static_cast<size_t>(i)] = (i * ds < valid) ? 1.0f : 0.0f;
+                const int64_t phase        = (phase0 + i) % span;
+                f1[static_cast<size_t>(i)] = (phase + 1 < span) ? 1.0f : 0.0f;
+                f2[static_cast<size_t>(i)] = (phase + 2 < span) ? 1.0f : 0.0f;
+            }
+            ggml_backend_tensor_set(in.valid, sv.data(), 0, sv.size() * sizeof(float));
+            ggml_backend_tensor_set(in.future[0], f1.data(), 0, f1.size() * sizeof(float));
+            ggml_backend_tensor_set(in.future[1], f2.data(), 0, f2.size() * sizeof(float));
+        }
+    }
+}
+
 }  // namespace transcribe::gigaam

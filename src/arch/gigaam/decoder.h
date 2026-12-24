@@ -46,6 +46,42 @@ transcribe_status build_host_decoder_weights(const GigaamWeights & w,
 // [T_enc * d_model] in T-major order — element (t, d) at offset
 // t*d_model + d. Matches the reference's `encoded.transpose(1, 2)`
 // flat layout.
+// Persistent per-stream RNN-T greedy decoder state carried across streaming
+// encoder chunks. Reset via reset() at stream_begin / stream_reset.
+struct RnntStreamState {
+    std::vector<float> h_cur;
+    std::vector<float> c_cur;
+    std::vector<float> h_next;
+    std::vector<float> c_next;
+    int                last_token      = -1;
+    bool               fresh           = true;
+    bool               predictor_dirty = true;
+    int                frame_offset    = 0;
+
+    void reset(int pred_hidden) {
+        h_cur.assign(static_cast<size_t>(pred_hidden), 0.0f);
+        c_cur.assign(static_cast<size_t>(pred_hidden), 0.0f);
+        h_next.assign(static_cast<size_t>(pred_hidden), 0.0f);
+        c_next.assign(static_cast<size_t>(pred_hidden), 0.0f);
+        last_token      = -1;
+        fresh           = true;
+        predictor_dirty = true;
+        frame_offset    = 0;
+    }
+};
+
+// Incremental RNN-T greedy decode step over `T_enc` new encoder frames.
+// Appends newly emitted tokens and global encoder frame indices to
+// `out_tokens` / `out_frames` and advances `state.frame_offset` by `T_enc`.
+transcribe_status decode_rnnt_greedy_stream_step(const HostDecoderWeights & host,
+                                                 const GigaamHParams &      hp,
+                                                 const float *              encoded,
+                                                 int                        T_enc,
+                                                 int                        max_symbols_per_step,
+                                                 RnntStreamState &          state,
+                                                 std::vector<int> &         out_tokens,
+                                                 std::vector<int> &         out_frames);
+
 transcribe_status decode_rnnt_greedy(const HostDecoderWeights & host,
                                      const GigaamHParams &      hp,
                                      const float *              encoded,
