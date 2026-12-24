@@ -383,8 +383,9 @@ transcribe_status run_multitalker(ParakeetSession *             pc,
     }
 
     if (pc->sched == nullptr) {
-        pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
-                                           static_cast<int>(pm->plan.scheduler_list.size()),
+        int              n_be    = 0;
+        ggml_backend_t * be_list = pc->sched_backends(pm, &n_be);
+        pc->sched = ggml_backend_sched_new(be_list, nullptr, n_be,
                                            /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
         if (pc->sched == nullptr) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet multitalker: ggml_backend_sched_new failed");

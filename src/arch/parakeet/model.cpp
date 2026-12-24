@@ -63,6 +63,9 @@ static_assert(std::is_base_of_v<transcribe_model, ParakeetModel>);
 static_assert(std::is_base_of_v<transcribe_session, ParakeetSession>);
 
 ParakeetSession::~ParakeetSession() {
+    // Free scheduler and compute_ctx BEFORE freeing session_cpu_backend
+    // (the scheduler holds a pointer to session_cpu_backend).
+    release_scratch();
     // Streaming cache tensors live in their own ggml_context + backend
     // buffer. Free buffer first (may hold a backend ref), then the ctx.
     if (stream_caches.buffer != nullptr) {
@@ -89,6 +92,10 @@ ParakeetSession::~ParakeetSession() {
     stream_caches.last_k.clear();
     stream_caches.last_v.clear();
     stream_caches.initialized = false;
+    if (session_cpu_backend != nullptr) {
+        safe_backend_free(session_cpu_backend);
+        session_cpu_backend = nullptr;
+    }
 }
 
 // Base release_scratch has freed sched/compute_ctx; drop what pointed into them.
@@ -449,7 +456,7 @@ transcribe_status init_streaming_caches(ParakeetSession * pc, ParakeetModel * pm
         pc->stream_caches.last_v[i]       = lv;
     }
 
-    pc->stream_caches.buffer = ggml_backend_alloc_ctx_tensors(pc->stream_caches.ctx, pm->plan.primary);
+    pc->stream_caches.buffer = ggml_backend_alloc_ctx_tensors(pc->stream_caches.ctx, pc->primary_backend_for_session(pm));
     if (pc->stream_caches.buffer == nullptr) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet stream init_caches: backend buffer alloc failed");
         ggml_free(pc->stream_caches.ctx);
@@ -758,10 +765,18 @@ transcribe_status init_context(transcribe_model *                model,
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
 
+    auto * pm     = static_cast<ParakeetModel *>(model);
     auto pc       = std::make_unique<ParakeetSession>();
     pc->model     = model;
     pc->n_threads = params->n_threads;
     pc->kv_type   = params->kv_type;
+    if (pm->plan.primary_kind == transcribe::BackendKind::Cpu && pm->plan.scheduler_list.size() == 1) {
+        pc->session_cpu_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        if (pc->session_cpu_backend == nullptr) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet init_context: failed to initialize per-session CPU backend");
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+    }
 
     *out_ctx = pc.release();
     return TRANSCRIBE_OK;
@@ -1383,9 +1398,12 @@ transcribe_status run_one_shot_inner(ParakeetSession *             pc,
     // ----- Allocate compute tensors via the multi-backend scheduler.
     // Created lazily, persists across calls. -----
     if (pc->sched == nullptr) {
-        pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
-                                           static_cast<int>(pm->plan.scheduler_list.size()),
-                                           /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+        {
+            int              n_be    = 0;
+            ggml_backend_t * be_list = pc->sched_backends(pm, &n_be);
+            pc->sched = ggml_backend_sched_new(be_list, nullptr, n_be,
+                                               /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+        }
         if (pc->sched == nullptr) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet run: ggml_backend_sched_new failed");
             return TRANSCRIBE_ERR_BACKEND;
@@ -1753,9 +1771,12 @@ transcribe_status run_vad_block(ParakeetSession *    pc,
         return TRANSCRIBE_ERR_GGUF;
     }
     if (pc->sched == nullptr) {
-        pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
-                                           static_cast<int>(pm->plan.scheduler_list.size()),
-                                           /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+        {
+            int              n_be    = 0;
+            ggml_backend_t * be_list = pc->sched_backends(pm, &n_be);
+            pc->sched = ggml_backend_sched_new(be_list, nullptr, n_be,
+                                               /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+        }
         if (pc->sched == nullptr) {
             return TRANSCRIBE_ERR_BACKEND;
         }
@@ -2088,9 +2109,12 @@ static transcribe_status run_batch_encode(ParakeetSession *                     
     }
 
     if (pc->sched == nullptr) {
-        pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
-                                           static_cast<int>(pm->plan.scheduler_list.size()),
-                                           /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+        {
+            int              n_be    = 0;
+            ggml_backend_t * be_list = pc->sched_backends(pm, &n_be);
+            pc->sched = ggml_backend_sched_new(be_list, nullptr, n_be,
+                                               /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+        }
         if (pc->sched == nullptr) {
             return TRANSCRIBE_ERR_BACKEND;
         }
@@ -2532,7 +2556,7 @@ transcribe_status ensure_pos_proj_cache(ParakeetSession * pc, ParakeetModel * pm
         ggml_set_name(t, nm);
         sc.pos_proj[static_cast<size_t>(i)] = t;
     }
-    sc.pos_proj_buf = ggml_backend_alloc_ctx_tensors(sc.pos_proj_ctx, pm->plan.primary);
+    sc.pos_proj_buf = ggml_backend_alloc_ctx_tensors(sc.pos_proj_ctx, pc->primary_backend_for_session(pm));
     if (sc.pos_proj_buf == nullptr) {
         return TRANSCRIBE_ERR_OOM;
     }
@@ -2814,9 +2838,12 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
         }
 
         if (pc->sched == nullptr) {
-            pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
-                                               static_cast<int>(pm->plan.scheduler_list.size()),
+            {
+            int              n_be    = 0;
+            ggml_backend_t * be_list = pc->sched_backends(pm, &n_be);
+            pc->sched = ggml_backend_sched_new(be_list, nullptr, n_be,
                                                /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+        }
             if (pc->sched == nullptr) {
                 log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet stream: sched_new failed");
                 return TRANSCRIBE_ERR_BACKEND;
@@ -3231,9 +3258,12 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
 
     // ----- Scheduler alloc + mel upload -----
     if (pc->sched == nullptr) {
-        pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
-                                           static_cast<int>(pm->plan.scheduler_list.size()),
-                                           /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+        {
+            int              n_be    = 0;
+            ggml_backend_t * be_list = pc->sched_backends(pm, &n_be);
+            pc->sched = ggml_backend_sched_new(be_list, nullptr, n_be,
+                                               /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+        }
         if (pc->sched == nullptr) {
             return TRANSCRIBE_ERR_BACKEND;
         }
@@ -4202,7 +4232,20 @@ transcribe_status stream_finalize(transcribe_session * session, transcribe_strea
 
 void stream_reset(transcribe_session * session) {
     auto * pc = static_cast<ParakeetSession *>(session);
-    pc->stream_pcm_buffer.clear();  // keep the allocation
+    pc->stream_pcm_buffer.clear();
+    // Trim oversized scratch buffers so an unusually long utterance does not
+    // permanently pin multi-MB heap allocations across subsequent short turns.
+    constexpr size_t kMaxRetainedPcmFloats = 16000 * 16;  // 16 s (~1 MiB)
+    if (pc->stream_pcm_buffer.capacity() > kMaxRetainedPcmFloats) {
+        std::vector<float>().swap(pc->stream_pcm_buffer);
+    }
+    constexpr size_t kMaxRetainedScratchFloats = 1024 * 1024;  // 4 MiB
+    if (pc->mel_buf.capacity() > kMaxRetainedScratchFloats) {
+        std::vector<float>().swap(pc->mel_buf);
+    }
+    if (pc->enc_host.capacity() > kMaxRetainedScratchFloats) {
+        std::vector<float>().swap(pc->enc_host);
+    }
     pc->stream_audio_input_samples = 0;
 }
 

@@ -401,6 +401,26 @@ struct ParakeetSession final : public transcribe_session {
     int32_t buf_chunk_step      = 0;
     bool    buf_active          = false;
 
+    // Per-session CPU backend handle (non-null when the parent ParakeetModel is
+    // CPU-only: plan.primary_kind == BackendKind::Cpu && scheduler_list.size() == 1).
+    // Giving each session its own lightweight ggml_backend_cpu allows multiple
+    // sessions to run inference and streaming concurrently in parallel while
+    // sharing ONE immutable ParakeetModel (mmap GGUF weights + promoted F32 conv weights).
+    ggml_backend_t session_cpu_backend = nullptr;
+
+    ggml_backend_t * sched_backends(ParakeetModel * pm, int * out_count) {
+        if (session_cpu_backend != nullptr) {
+            *out_count = 1;
+            return &session_cpu_backend;
+        }
+        *out_count = static_cast<int>(pm->plan.scheduler_list.size());
+        return pm->plan.scheduler_list.data();
+    }
+
+    ggml_backend_t primary_backend_for_session(ParakeetModel * pm) const {
+        return session_cpu_backend != nullptr ? session_cpu_backend : pm->plan.primary;
+    }
+
     ParakeetSession() = default;
     ~ParakeetSession() override;
     void on_scratch_released() noexcept override;

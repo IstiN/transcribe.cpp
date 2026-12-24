@@ -181,6 +181,30 @@ impl Model {
         Session::new(self, options)
     }
 
+    /// Whether this loaded model supports running multiple independent
+    /// [`Session`]s concurrently in parallel on the same shared [`Model`]
+    /// (sharing read-only weights and promoted CPU weight buffers).
+    pub fn supports_concurrent_sessions(&self) -> bool {
+        self.arch() == "parakeet" && self.backend() == "CPU"
+    }
+
+    /// Open a concurrent ASR session with explicit options that runs in
+    /// parallel with other concurrent sessions on the same [`Model`] without
+    /// acquiring the per-model compute lock.
+    ///
+    /// Errors with [`Error::Unsupported`] if
+    /// [`Model::supports_concurrent_sessions`] is `false`.
+    pub fn concurrent_session_with(&self, options: &SessionOptions) -> Result<Session> {
+        if !self.supports_concurrent_sessions() {
+            return Err(Error::Unsupported(format!(
+                "concurrent sessions are not supported for arch={} backend={}",
+                self.arch(),
+                self.backend()
+            )));
+        }
+        Session::new_concurrent(self, options)
+    }
+
     /// Open a diarization session with default options. Errors with
     /// [`Error::UnsupportedRole`] unless the model serves [`Role::Diarize`](crate::Role).
     pub fn diarize_session(&self) -> Result<DiarizeSession> {

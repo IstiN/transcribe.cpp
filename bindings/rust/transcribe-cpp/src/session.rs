@@ -36,6 +36,11 @@ pub struct Session {
     // Retained so the abort callback's userdata pointer stays valid while
     // installed. `None` when no cancel token is set.
     cancel: Option<Arc<AtomicBool>>,
+    // When true, this session owns an independent native compute backend
+    // (e.g. per-session CPU backend on ParakeetModel) and may run concurrently
+    // with other concurrent sessions on the same Model without taking
+    // `model.compute_lock`.
+    concurrent: bool,
 }
 
 impl std::fmt::Debug for Session {
@@ -58,6 +63,14 @@ impl Drop for Session {
 
 impl Session {
     pub(crate) fn new(model: &Model, options: &SessionOptions) -> Result<Session> {
+        Self::new_inner(model, options, false)
+    }
+
+    pub(crate) fn new_concurrent(model: &Model, options: &SessionOptions) -> Result<Session> {
+        Self::new_inner(model, options, true)
+    }
+
+    fn new_inner(model: &Model, options: &SessionOptions, concurrent: bool) -> Result<Session> {
         let mut params: sys::transcribe_session_params = unsafe { std::mem::zeroed() };
         unsafe { sys::transcribe_session_params_init(&mut params) };
         params.n_threads = options.n_threads;
@@ -73,7 +86,21 @@ impl Session {
             ptr: out,
             model: Arc::clone(&model.inner),
             cancel: None,
+            concurrent,
         })
+    }
+
+    fn run_compute<R>(
+        &self,
+        refuse_if_streaming: Option<&str>,
+        f: impl FnOnce(&mut bool) -> R,
+    ) -> Result<R> {
+        if self.concurrent {
+            let mut dummy = false;
+            Ok(f(&mut dummy))
+        } else {
+            self.model.with_compute(refuse_if_streaming, f)
+        }
     }
 
     /// Install a [`CancelToken`] so an in-flight run/stream can be aborted from
@@ -118,7 +145,7 @@ impl Session {
         let (params, _lang, _target, _family, _prompting) = build_run_params(options)?;
         let n = clamp_len(pcm.len())?;
 
-        let status = self.model.with_compute(
+        let status = self.run_compute(
             Some("a stream is active on this model; finish or drop it before run()"),
             |_| unsafe { sys::transcribe_run(self.ptr, pcm.as_ptr(), n, &params) },
         )?;
@@ -155,7 +182,7 @@ impl Session {
             .collect::<Result<_>>()?;
         let n = clamp_len(pcms.len())?;
 
-        let status = self.model.with_compute(
+        let status = self.run_compute(
             Some("a stream is active on this model; finish or drop it before run_batch()"),
             |_| unsafe {
                 sys::transcribe_run_batch(self.ptr, ptrs.as_ptr(), lens.as_ptr(), n, &params)
@@ -223,20 +250,23 @@ impl Session {
         // Claim the model's compute lease for the whole stream lifetime: a
         // stream spans begin..drop, so per-call locking alone would let a
         // second stream (or a run) on another session race it.
-        self.model.with_compute(
+        let holds_lease = !self.concurrent;
+        self.run_compute(
             Some("a stream is already active on this model"),
             |lease| -> Result<()> {
                 check(
                     unsafe { sys::transcribe_stream_begin(self.ptr, &run_params, &stream_params) },
                     "stream begin",
                 )?;
-                *lease = true; // released at finalize/reset, or by Stream::drop
+                if holds_lease {
+                    *lease = true; // released at finalize/reset, or by Stream::drop
+                }
                 Ok(())
             },
         )??;
         Ok(Stream {
             session: self,
-            holds_lease: true,
+            holds_lease,
         })
     }
 
@@ -514,7 +544,7 @@ impl Stream<'_> {
         // rejected before the native hook (e.g. NaN) leaves it ACTIVE and keeps it.
         let ptr = self.session.ptr;
         let held = self.holds_lease;
-        let (status, ended) = self.session.model.with_compute(None, |lease| {
+        let (status, ended) = self.session.run_compute(None, |lease| {
             let st = unsafe { sys::transcribe_stream_feed(ptr, pcm.as_ptr(), n, &mut update) };
             let ended = unsafe { sys::transcribe_stream_get_state(ptr) }
                 == sys::transcribe_stream_state::TRANSCRIBE_STREAM_FAILED;
@@ -535,7 +565,7 @@ impl Stream<'_> {
     pub fn finalize(&mut self) -> Result<StreamUpdate> {
         let mut update: sys::transcribe_stream_update = unsafe { std::mem::zeroed() };
         unsafe { sys::transcribe_stream_update_init(&mut update) };
-        let status = self.session.model.with_compute(None, |lease| {
+        let status = self.session.run_compute(None, |lease| {
             let st = unsafe { sys::transcribe_stream_finalize(self.session.ptr, &mut update) };
             // Finalize ends the active stream (Finished, or Failed on error);
             // either way it is no longer active, so free the model's compute
@@ -556,7 +586,7 @@ impl Stream<'_> {
     /// this `Stream` to drop.
     pub fn reset(&mut self) {
         // Releases the lease only if this stream holds it (it may be another session's).
-        let _ = self.session.model.with_compute(None, |lease| {
+        let _ = self.session.run_compute(None, |lease| {
             unsafe { sys::transcribe_stream_reset(self.session.ptr) };
             if self.holds_lease {
                 *lease = false;
