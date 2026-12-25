@@ -29,7 +29,9 @@
 #include <cstring>
 #include <fstream>
 #include <ios>
+#include <map>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace transcribe::load_common {
@@ -496,6 +498,8 @@ void WeightStorage::reset() noexcept {
     mapped_buffer_ = nullptr;
     safe_buffer_free(copy_buffer_);
     copy_buffer_ = nullptr;
+    safe_buffer_free(repack_buffer_);
+    repack_buffer_ = nullptr;
     file_.reset();
 }
 
@@ -737,6 +741,168 @@ transcribe_status allocate_weights(const std::string &                  path,
     return TRANSCRIBE_OK;
 }
 
+// Move eligible encoder weights ("enc.*", 2-D, contiguous, a type the CPU
+// repack kernels support on this machine) into a CPU_REPACK buffer, where
+// ggml stores them in the interleaved layout its repacked GEMM kernels read.
+// Runs after the weights are loaded, so the original bytes are copied from
+// wherever they live (file mapping or copy buffer) with one whole-tensor
+// ggml_backend_tensor_set, which repacks them.
+//
+// Only MUL_MAT reads the repacked layout, so a tensor qualifies only when
+// every graph use of a weight is MUL_MAT with the weight as src[0]; that
+// holds for the GigaAM encoder linears. Decoder / predictor / joint tensors
+// are never touched: they are read back as raw bytes at load
+// (readback_f32), and a repack buffer has no get_tensor.
+//
+// On by default; TRANSCRIBE_ENC_REPACK=0 disables it. On CPUs without a
+// repack kernel for the tensor type (e.g. Q8_0 on x86) nothing is moved.
+void repack_encoder_weights(ggml_context *      ctx_meta,
+                            const BackendPlan & plan,
+                            const char *        error_tag,
+                            WeightStorage &     storage) {
+    if (ctx_meta == nullptr || plan.primary == nullptr || plan.primary_kind != BackendKind::Cpu) {
+        return;
+    }
+    if (storage.repack_buffer_ != nullptr) {
+        return;
+    }
+    const char * env_value = env::str("TRANSCRIBE_ENC_REPACK");
+    if (env_value != nullptr && env_value[0] == '0') {
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: encoder repack disabled (TRANSCRIBE_ENC_REPACK=%s)", error_tag,
+                env_value);
+        return;
+    }
+
+    ggml_backend_dev_t dev             = ggml_backend_get_device(plan.primary);
+    auto               get_extra_bufts = reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
+        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts"));
+    if (get_extra_bufts == nullptr) {
+        return;
+    }
+    ggml_backend_buffer_type_t repack_buft = nullptr;
+    for (ggml_backend_buffer_type_t * b = get_extra_bufts(dev); b != nullptr && *b != nullptr; ++b) {
+        if (std::strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
+            repack_buft = *b;
+            break;
+        }
+    }
+    if (repack_buft == nullptr) {
+        return;
+    }
+
+    auto candidate = [](const ggml_tensor * t) {
+        return t->view_src == nullptr && t->view_offs == 0 && t->op == GGML_OP_NONE && t->data != nullptr &&
+               t->buffer != nullptr && std::strncmp(ggml_get_name(t), "enc.", 4) == 0 && ggml_n_dims(t) == 2 &&
+               ggml_is_contiguous(t) && ggml_backend_buffer_is_host(t->buffer);
+    };
+
+    // Whether the repack buffer would attach a kernel to `t`: its init_tensor
+    // stores the chosen tensor traits in t->extra (null when unsupported).
+    // Probed on a scratch tensor in a tiny private context so the real
+    // tensor is left untouched when it cannot be repacked.
+    std::map<std::pair<int, std::pair<int64_t, int64_t>>, bool> support_cache;
+    auto                                                        repack_supported = [&](const ggml_tensor * t) {
+        const auto key = std::make_pair(static_cast<int>(t->type), std::make_pair(t->ne[0], t->ne[1]));
+        auto       it  = support_cache.find(key);
+        if (it != support_cache.end()) {
+            return it->second;
+        }
+        bool             supported = false;
+        ggml_init_params ip{ ggml_tensor_overhead() + 64, nullptr, true };
+        if (ggml_context * probe_ctx = ggml_init(ip); probe_ctx != nullptr) {
+            ggml_tensor *         probe = ggml_new_tensor_2d(probe_ctx, t->type, t->ne[0], t->ne[1]);
+            ggml_backend_buffer_t probe_buf =
+                probe != nullptr ?
+                    ggml_backend_buft_alloc_buffer(repack_buft, ggml_backend_buft_get_alloc_size(repack_buft, probe)) :
+                    nullptr;
+            if (probe_buf != nullptr) {
+                if (ggml_backend_tensor_alloc(probe_buf, probe, ggml_backend_buffer_get_base(probe_buf)) ==
+                        GGML_STATUS_SUCCESS &&
+                    probe->extra != nullptr) {
+                    supported = true;
+                }
+                safe_buffer_free(probe_buf);
+            }
+            ggml_free(probe_ctx);
+        }
+        support_cache.emplace(key, supported);
+        return supported;
+    };
+
+    const size_t alignment    = ggml_backend_buft_get_alignment(repack_buft);
+    size_t       n_candidates = 0, candidate_bytes = 0, total = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
+        if (!candidate(t)) {
+            continue;
+        }
+        ++n_candidates;
+        candidate_bytes += ggml_nbytes(t);
+        if (repack_supported(t)) {
+            total += ggml_backend_buft_get_alloc_size(repack_buft, t) + alignment;
+        }
+    }
+    if (n_candidates == 0) {
+        return;
+    }
+    if (total == 0) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO,
+                "%s: encoder repack: 0/%zu enc.* 2D tensors repacked (%.1f MiB kept as-is; no CPU repack kernel for "
+                "their type)",
+                error_tag, n_candidates, candidate_bytes / k_mib);
+        return;
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(repack_buft, total);
+    if (buffer == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                "%s: encoder repack: cannot allocate %.1f MiB CPU_REPACK buffer; keeping weights as-is", error_tag,
+                total / k_mib);
+        return;
+    }
+
+    size_t offset = 0, moved = 0, moved_bytes = 0;
+    char * base = static_cast<char *>(ggml_backend_buffer_get_base(buffer));
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
+        if (!candidate(t) || !repack_supported(t)) {
+            continue;
+        }
+        ggml_backend_buffer_t old_buffer = t->buffer;
+        void *                old_data   = t->data;
+        void *                old_extra  = t->extra;
+        const size_t          nbytes     = ggml_nbytes(t);
+
+        t->buffer               = nullptr;
+        t->data                 = nullptr;
+        t->extra                = nullptr;
+        offset                  = (offset + alignment - 1) / alignment * alignment;
+        const size_t alloc_size = ggml_backend_buft_get_alloc_size(repack_buft, t);
+        if (offset + alloc_size <= ggml_backend_buffer_get_size(buffer) &&
+            ggml_backend_tensor_alloc(buffer, t, base + offset) == GGML_STATUS_SUCCESS && t->extra != nullptr) {
+            ggml_backend_tensor_set(t, old_data, 0, nbytes);
+            ++moved;
+            moved_bytes += nbytes;
+        } else {
+            t->buffer = old_buffer;
+            t->data   = old_data;
+            t->extra  = old_extra;
+        }
+        offset += alloc_size;
+    }
+
+    if (moved == 0) {
+        safe_buffer_free(buffer);
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: encoder repack: 0/%zu enc.* 2D tensors repacked", error_tag,
+                n_candidates);
+        return;
+    }
+    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    storage.repack_buffer_ = buffer;
+    log_msg(TRANSCRIBE_LOG_LEVEL_INFO,
+            "%s: encoder repack: %zu/%zu enc.* 2D tensors repacked (%.1f MiB) in %s; %zu kept as-is (%.1f MiB)",
+            error_tag, moved, n_candidates, moved_bytes / k_mib, ggml_backend_buffer_name(buffer), n_candidates - moved,
+            (candidate_bytes - moved_bytes) / k_mib);
+}
+
 transcribe_status load_weights(const std::string &                  path,
                                const gguf_context *                 gguf_data,
                                ggml_context *                       ctx_meta,
@@ -748,7 +914,12 @@ transcribe_status load_weights(const std::string &                  path,
         st != TRANSCRIBE_OK) {
         return st;
     }
-    return stream_tensor_data(path, gguf_data, ctx_meta, error_tag, &out);
+    if (const transcribe_status st = stream_tensor_data(path, gguf_data, ctx_meta, error_tag, &out);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    repack_encoder_weights(ctx_meta, plan, error_tag, out);
+    return TRANSCRIBE_OK;
 }
 
 transcribe_status stream_tensor_data(const std::string &   path,

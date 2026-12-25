@@ -127,10 +127,17 @@ class WeightStorage {
                                                      const BackendPlan & plan,
                                                      const char *        error_tag,
                                                      WeightStorage &     out);
+    friend void              repack_encoder_weights(ggml_context *      ctx_meta,
+                                                    const BackendPlan & plan,
+                                                    const char *        error_tag,
+                                                    WeightStorage &     storage);
 
     MappedFile            file_;
     ggml_backend_buffer_t mapped_buffer_ = nullptr;
     ggml_backend_buffer_t copy_buffer_   = nullptr;
+    // Encoder weights moved into a CPU_REPACK buffer (see
+    // repack_encoder_weights). Freed by reset() together with the others.
+    ggml_backend_buffer_t repack_buffer_ = nullptr;
 };
 
 // Whether a load may memory-map weights: false when params->no_mmap is set
